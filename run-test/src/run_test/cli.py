@@ -385,7 +385,7 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
             f"[{datetime.now().isoformat(timespec='seconds')}] "
             f"prefilter 处理={pre.get('processed', 0)} "
             f"保留={pre.get('kept', 0)} 排除={pre.get('filtered_out', 0)} "
-            f"筛选成功={len(report['selected'])} 执行={len(report['executed'])}",
+            f"筛选成功={len(report['selected'])} 筛选过滤={len(report.get('filtered', []))} 执行={len(report['executed'])}",
             flush=True,
         )
         for e in report["select_errors"]:

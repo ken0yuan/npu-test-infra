@@ -187,7 +187,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     # blocked 恢复目标由人工按原因指定（requeue）。
     STATE_BLOCKED: frozenset({
         STATE_IDENTITY_PENDING, STATE_PENDING_ANALYSIS, STATE_PENDING_TEST,
-        STATE_EXPIRED, STATE_FAILED,
+        STATE_EXPIRED, STATE_FAILED, STATE_FILTERED_OUT,
     }),
 }
 
@@ -729,6 +729,37 @@ class QueueStore:
         task = self.get_task(task_id)
         assert task is not None
         return task
+
+    def filter_empty_selection(self, task_id: str, report: dict, analysis_output: str) -> Task:
+        """Close a proven empty selection, including reviewed historical rc=4 records."""
+        from .selection_outcome import empty_selection_disposition
+        decision = empty_selection_disposition(report)
+        if decision['outcome'] != 'filtered_out':
+            raise QueueError('Empty selection must remain reviewable: ' + decision['reason_code'])
+        conn = self._connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            task = self._get_task_conn(conn, task_id)
+            if report.get('pr_commit') != task.pytorch_commit or task.test_manifest:
+                raise QueueError('Empty selection evidence does not match an unexecuted task')
+            if task.state == STATE_FILTERED_OUT:
+                return task
+            if task.state == STATE_BLOCKED:
+                if 'selection needs review (no eligible test/caller)' not in (task.error_reason or ''):
+                    raise QueueError('This blocked task is not a reviewed empty-selection record')
+            elif task.state != STATE_PENDING_ANALYSIS:
+                raise QueueError('Only pending_analysis or reviewed empty-selection tasks can be filtered')
+            reason = f"selection_filtered: {decision['reason_code']}; coverage=unverified; see test-plan.json"
+            self._transition_conn(conn, task, STATE_FILTERED_OUT, reason,
+                                  extra_set={'analysis_output':str(analysis_output)})
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return self.get_task(task_id)
 
     def mark_blocked(self, task_id: str, reason: str) -> Task:
         if not isinstance(reason, str) or not reason.strip():

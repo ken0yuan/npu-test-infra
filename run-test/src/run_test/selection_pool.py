@@ -59,7 +59,11 @@ class SelectionPool:
             atomic_json(path, {**previous, 'retry_at': time.time() + 1, 'last_exit': rc})
         elif rc == 0:
             atomic_json(path, {'failures': 0, 'last_exit': 0, 'finished_at': time.time()})
-            self.events.put(('selected', task.task_id))
+            if current and current.state == 'filtered_out':
+                self.events.put(('filtered', task.task_id))
+                remove_staging(self.config, task)
+            else:
+                self.events.put(('selected', task.task_id))
         elif rc != 3:
             failures = previous.get('failures', 0) + 1
             message = f'{task.task_id}: selection exited {rc}; see select-one.log'
@@ -155,7 +159,7 @@ class SelectionPool:
                 key, value = self.events.get_nowait()
             except queue.Empty:
                 break
-            report[key].append(value)
+            report.setdefault(key, []).append(value)
         report['in_flight'] = list(self.running)
 
     def close(self):

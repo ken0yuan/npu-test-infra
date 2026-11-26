@@ -231,12 +231,20 @@ def _run_selection_body(
     print(f"\n计划文件: {plan_path}")
 
     if not manifest:
-        # 没有候选 = selector 不确定，不得当作“不需要测试”，也不提交空清单。
-        print("无可用清单条目（候选未能展开或全部被跳过）；不提交，请人工查看计划文件", file=sys.stderr)
-        report['selection_outcome'] = 'needs_review'
-        report['selection_reason'] = 'No eligible source test or helper caller was resolved; inspect catalog and coverage gaps.'
+        from .selection_outcome import empty_selection_disposition
+        decision = empty_selection_disposition(report)
+        report['selection_outcome'] = decision['outcome']
+        report['selection_reason'] = decision['reason']
+        report['empty_selection_disposition'] = decision
         from .task_staging import atomic_json
         atomic_json(plan_path, report)
+        atomic_json(out_dir / 'selection-disposition.json', decision)
+        if decision['outcome'] == 'filtered_out':
+            if not no_submit:
+                store.filter_empty_selection(task.task_id, report, str(plan_path))
+            print('无可执行用例：' + decision['reason_code'] + '；保留覆盖缺口，不计测试通过')
+            return 0
+        print('筛选需要修复：' + decision['reason_code'], file=sys.stderr)
         return 4
     if no_submit:
         print("（--no-submit：清单未提交）")
@@ -255,7 +263,7 @@ def pipeline_once(config: dict, *, max_tasks_per_round: int = 50) -> dict[str, A
     from .executor import Executor
     from .obs import make_downloader
     from .selection_pool import get_pool
-    report = {'prefilter': {}, 'selected': [], 'select_errors': [], 'executed': []}
+    report = {'prefilter': {}, 'selected': [], 'filtered': [], 'select_errors': [], 'executed': []}
     pool = get_pool(config)
     # Synchronize first scheduling tick only; never wait for an entire analysis.
     pool.started.wait(1)
