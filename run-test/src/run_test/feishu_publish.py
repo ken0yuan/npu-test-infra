@@ -540,22 +540,66 @@ class Publisher:
         return receipt
 
 
+def _published_receipt(config, cfg, root, pr):
+    # Read the current evidence, not just current.json: the renderer may not
+    # have caught up with a newly stored result. A completed publication needs
+    # neither a renderer lock nor a publisher lock nor any network request.
+    fingerprint = result_docs.digest(result_docs.encoded(result_docs.load_report(config, pr)).encode())
+    path = root / cfg['FEISHU_TEST_FOLDER_TOKEN'] / f'PR_{pr}' / (fingerprint + '.json')
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return None
+    if state.get('status') != 'published':
+        return None
+    receipt = state.get('receipt') or {}
+    if (state.get('pr_number') != pr or state.get('fingerprint') != fingerprint
+            or state.get('folder') != cfg['FEISHU_TEST_FOLDER_TOKEN']
+            or receipt.get('pr_number') != pr or receipt.get('fingerprint') != fingerprint
+            or not receipt.get('document_id')
+            or not receipt.get('verification', {}).get('content_verified')):
+        raise PublishError('已发布回执与当前报告不一致，保留现场等待核对')
+    return {**receipt, 'changed': False,
+            'url': cfg['FEISHU_DOMAIN'] + '/docx/' + receipt['document_id']}
+
+
 def publish(config, pr):
     settings = (config.get('reports') or {}).get('feishu') or {}
     if not settings.get('env_file'):
         raise PublishError('请配置 reports.feishu.env_file')
     cfg = credentials(settings['env_file'])
-    pointer = result_docs.generate(config, pr)
-    version = Path(pointer['version'])
-    raw = (version / 'feishu-plan.json').read_bytes()
-    if result_docs.digest(raw) != pointer['files']['feishu-plan.json']:
-        raise PublishError('待发布内容校验失败')
-    plan = json.loads(raw)
     root = store_paths(config).data_root / 'feishu-publish'
+    receipt = _published_receipt(config, cfg, root, pr)
+    if receipt is not None:
+        return receipt
     root.mkdir(exist_ok=True)
-    conn = sqlite3.connect(root / 'publish-lock.db', timeout=1)
+    conn = sqlite3.connect(root / 'publish-lock.db', timeout=0)
     try:
-        conn.execute('BEGIN IMMEDIATE')
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+        except sqlite3.OperationalError as error:
+            # Only contention at this dedicated mutex is a deferral. Result
+            # DB errors, disk errors and uncertain remote writes remain errors.
+            code = getattr(error, 'sqlite_errorcode', None)
+            # Python 3.10 does not expose sqlite_errorcode on exceptions.
+            busy = (code & 0xff in (5, 6) if isinstance(code, int) else
+                    str(error).partition(':')[0] in ('database is locked',
+                        'database table is locked', 'database schema is locked'))
+            if not busy:
+                raise
+            return {'pr_number': pr, 'status': 'deferred', 'changed': False,
+                    'reason': 'publication_lock_busy', 'retry': 'next_scan'}
+        # Another publisher may have completed between the first read and lock
+        # acquisition. Re-read the current evidence and receipt under the lock.
+        receipt = _published_receipt(config, cfg, root, pr)
+        if receipt is not None:
+            return receipt
+        pointer = result_docs.generate(config, pr)
+        version = Path(pointer['version'])
+        raw = (version / 'feishu-plan.json').read_bytes()
+        if result_docs.digest(raw) != pointer['files']['feishu-plan.json']:
+            raise PublishError('待发布内容校验失败')
+        plan = json.loads(raw)
         worker = Publisher(Feishu(cfg), cfg['FEISHU_TEST_FOLDER_TOKEN'], root,
                            domain=cfg.get('FEISHU_DOMAIN', ''))
         def still_current():
@@ -571,11 +615,13 @@ def publish(config, pr):
 def scan(config):
     with sqlite3.connect(store_paths(config).pr_db.resolve().as_uri() + '?mode=ro', uri=True) as conn:
         prs = [r[0] for r in conn.execute('SELECT pr_number FROM pr_results ORDER BY pr_number')]
-    results, errors = [], []
+    results, errors, deferred = [], [], []
     for pr in prs:
         try:
-            results.append(publish(config, pr))
+            result = publish(config, pr)
+            (deferred if result.get('status') == 'deferred' else results).append(result)
         except (PublishError, OSError, ValueError, KeyError, sqlite3.Error) as error:
             errors.append({'pr_number': pr, 'error': str(error)})
     return {'published': sum(r['changed'] for r in results), 'unchanged': sum(not r['changed'] for r in results),
+            'deferred': len(deferred), 'deferred_results': deferred,
             'results': results, 'errors': errors}
